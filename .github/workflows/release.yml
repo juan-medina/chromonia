@@ -156,7 +156,9 @@ jobs:
       - name: Verify Windows 32-bit binary
         if: matrix.artifact == 'windows-32'
         run: |
-          file publish/windows-32/chromonia.exe | tee /dev/stderr | grep -q "PE32 executable"
+          out=$(file publish/windows-32/chromonia.exe)
+          echo "$out"
+          echo "$out" | grep -q "PE32 executable"
 
       - name: Package
         run: |
