@@ -4,20 +4,15 @@
 using System.Text.Json;
 using System.Threading.Tasks;
 using Godot;
-using Velopack;
-using Velopack.Sources;
 
 namespace Chromonia.AppUpdater;
 
 public partial class AppUpdater : Node
 {
-    private const string UpdateUrl = "https://github.com/juan-medina/chromonia";
     private const string ReleasesUrl = "https://github.com/juan-medina/chromonia/releases/latest";
     private const string ApiReleasesUrl = "https://api.github.com/repos/juan-medina/chromonia/releases/latest";
 
     private ToastNotification.ToastNotification _toast = null!;
-    private UpdateManager? _manager;
-    private UpdateInfo? _update;
 
     public override void _Ready()
     {
@@ -35,37 +30,12 @@ public partial class AppUpdater : Node
                 return;
             }
 
-            var source = new GithubSource(UpdateUrl, null, false);
-            _manager = new UpdateManager(source);
-
-            if (_manager.IsInstalled)
-            {
-                await CheckVelopackUpdateAsync();
-            }
-            else
-            {
-                await CheckGithubUpdateAsync();
-            }
+            await CheckGithubUpdateAsync();
         }
         catch (System.Exception e)
         {
             GD.PushWarning($"[UpdateManager] Update check failed: {e.Message}");
         }
-    }
-
-    private async Task CheckVelopackUpdateAsync()
-    {
-        _update = await _manager!.CheckForUpdatesAsync();
-        if (_update == null) return;
-
-        await _manager.DownloadUpdatesAsync(_update);
-
-        _toast.ShowToast(
-            "Update ready",
-            $"Version {_update.TargetFullRelease.Version} available — click to restart.",
-            duration: 10.0f,
-            onClick: UpdateVelopackClick
-        );
     }
 
     private async Task CheckGithubUpdateAsync()
@@ -97,16 +67,6 @@ public partial class AppUpdater : Node
         if (!System.Version.TryParse(latest, out var latestVer)) return false;
         if (!System.Version.TryParse(current, out var currentVer)) return false;
         return latestVer > currentVer;
-    }
-
-    private void UpdateVelopackClick()
-    {
-        if (_update == null || _manager == null) return;
-
-        _manager.ApplyUpdatesAndRestart(_update);
-
-        // we apply the update so we quit the game
-        GetTree().Quit();
     }
 
     private static void UpdateGithubClick()

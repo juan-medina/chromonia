@@ -11,7 +11,7 @@ config_version=5
 [application]
 
 config/name="Chromonia"
-config/version="1.0.3702"
+config/version="1.1.0"
 run/main_scene="uid://31g8304281y2"
 config/features=PackedStringArray("4.6", "C#", "Forward Plus")
 boot_splash/bg_color=Color(0, 0, 0, 1)
@@ -95,6 +95,8 @@ pause_game={
 [rendering]
 
 rendering_device/driver.windows="d3d12"
+renderer/rendering_method.legacy="gl_compatibility"
 textures/vram_compression/import_etc2_astc=true
 viewport/hdr_2d=true
+viewport/hdr_2d.legacy=false
 environment/defaults/default_clear_color=Color(0, 0, 0, 1)

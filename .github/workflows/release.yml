@@ -4,215 +4,294 @@
 name: Release
 
 on:
-    push:
-        tags:
-            - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and package all targets without tagging, creating a GitHub Release, or uploading to itch.io"
+        type: boolean
+        required: false
+        default: false
+      publish_itch:
+        description: "Upload packaged builds to itch.io via butler"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
-    build:
-        name: Build ${{ matrix.rid }}
-        runs-on: ${{ matrix.os }}
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - os: windows-latest
-                      rid: win-x64
-                      preset: Windows Desktop
-                      output: chromonia.exe
-                    - os: ubuntu-latest
-                      rid: linux-x64
-                      preset: Linux
-                      output: chromonia
-                    - os: macos-15
-                      rid: osx-universal
-                      preset: macOS
-                      output: chromonia.zip
+  prepare:
+    name: Prepare tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-        steps:
-            -   name: Checkout
-                uses: actions/checkout@v4
-                with:
-                    lfs: true
+      - name: Read version from Game/version.props
+        id: version
+        run: |
+          version=$(python3 - <<'EOF'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("Game/version.props").getroot()
+          pg = root.find("PropertyGroup")
+          major = pg.find("VersionMajor").text.strip()
+          minor = pg.find("VersionMinor").text.strip()
+          build = pg.find("VersionBuild").text.strip()
+          print(f"{major}.{minor}.{build}")
+          EOF
+          )
+          if [ -z "$version" ]; then
+            echo "::error::Could not read version from Game/version.props"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "Preparing v$version (dry_run=${{ inputs.dry_run }})"
 
-            -   name: Setup .NET
-                uses: actions/setup-dotnet@v4
-                with:
-                    dotnet-version: '8.0.x'
+      - name: Fail if tag already exists
+        if: ${{ !inputs.dry_run }}
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists. Bump version in Game/version.props before releasing."
+            exit 1
+          fi
 
-            -   name: Cache NuGet packages
-                uses: actions/cache@v4
-                with:
-                    path: ~/.nuget/packages
-                    key: nuget-${{ runner.os }}-${{ hashFiles('Game/**/*.csproj') }}
-                    restore-keys: nuget-${{ runner.os }}-
+      - name: Create and push tag
+        if: ${{ !inputs.dry_run }}
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "Release $tag"
+          git push origin "$tag"
 
-            -   name: Setup Godot
-                uses: chickensoft-games/setup-godot@v2
-                with:
-                    version: 4.6.1
-                    use-dotnet: true
-                    include-templates: true
-                    cache: true
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: windows-64
+            preset: Windows Desktop
+            output: chromonia.exe
+            archive: winzip
+          - os: windows-latest
+            artifact: windows-32
+            preset: Windows Desktop (32-bit)
+            output: chromonia.exe
+            archive: winzip
+          - os: ubuntu-latest
+            artifact: linux-64
+            preset: Linux
+            output: chromonia
+            archive: targz
+          - os: macos-15
+            artifact: macos
+            preset: macOS
+            output: chromonia.zip
+            archive: macos-zip
 
-            -   name: Import project assets
-                shell: bash
-                working-directory: Game
-                env:
-                    GODOT_DISABLE_LEAK_CHECKS: 1
-                run: godot --headless --import
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
 
-            -   name: Export
-                shell: bash
-                working-directory: Game
-                env:
-                    EnableVersionBump: false
-                run: |
-                    mkdir -p ../publish/${{ matrix.rid }}
-                    godot --headless --export-release "${{ matrix.preset }}" ../publish/${{ matrix.rid }}/${{ matrix.output }}
+      - name: Verify LFS assets
+        run: |
+          if grep -rl "^version https://git-lfs" Game/ 2>/dev/null | grep -q .; then
+            echo "::error::LFS objects under Game/ were not fetched"
+            exit 1
+          fi
 
-            -   name: Upload build artifact
-                uses: actions/upload-artifact@v4
-                with:
-                    name: publish-${{ matrix.rid }}
-                    path: publish/${{ matrix.rid }}
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
 
-    pack:
-        name: Pack ${{ matrix.rid }}
-        needs: build
-        runs-on: ${{ matrix.os }}
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - os: windows-latest
-                      rid: win-x64
-                    - os: ubuntu-latest
-                      rid: linux-x64
-                    - os: macos-15
-                      rid: osx-universal
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('Game/**/*.csproj') }}
+          restore-keys: nuget-${{ runner.os }}-
 
-        permissions:
-            contents: write
+      - name: Setup Godot
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: 4.6.1
+          use-dotnet: true
+          include-templates: true
+          cache: true
 
-        steps:
-            -   name: Checkout
-                uses: actions/checkout@v4
+      - name: Import project assets
+        working-directory: Game
+        env:
+          GODOT_DISABLE_LEAK_CHECKS: 1
+        run: godot --headless --import
 
-            -   name: Setup .NET
-                uses: actions/setup-dotnet@v4
-                with:
-                    dotnet-version: '8.0.x'
+      - name: Export
+        working-directory: Game
+        env:
+          EnableVersionBump: false
+        run: |
+          mkdir -p "../publish/${{ matrix.artifact }}"
+          godot --headless --export-release "${{ matrix.preset }}" "../publish/${{ matrix.artifact }}/${{ matrix.output }}"
 
-            -   name: Download build artifact
-                uses: actions/download-artifact@v4
-                with:
-                    name: publish-${{ matrix.rid }}
-                    path: publish/${{ matrix.rid }}
+      - name: Verify Windows 32-bit binary
+        if: matrix.artifact == 'windows-32'
+        run: |
+          file publish/windows-32/chromonia.exe | tee /dev/stderr | grep -q "PE32 executable"
 
-            -   name: Cache Velopack CLI
-                uses: actions/cache@v4
-                with:
-                    path: ~/.dotnet/tools
-                    key: velopack-cli-${{ runner.os }}
+      - name: Package
+        run: |
+          v="${{ needs.prepare.outputs.version }}"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          case "${{ matrix.archive }}" in
+            winzip)
+              cp EULA.MD LICENSE "publish/${{ matrix.artifact }}/"
+              out_zip=$(cygpath -w "$GITHUB_WORKSPACE/dist/chromonia-$v-${{ matrix.artifact }}.zip")
+              (cd "publish/${{ matrix.artifact }}" && pwsh -NoProfile -Command "Compress-Archive -Path * -DestinationPath '$out_zip' -Force")
+              ;;
+            targz)
+              chmod +x "publish/${{ matrix.artifact }}/chromonia"
+              cp EULA.MD LICENSE "publish/${{ matrix.artifact }}/"
+              tar -czf "$GITHUB_WORKSPACE/dist/chromonia-$v-${{ matrix.artifact }}.tar.gz" -C "publish/${{ matrix.artifact }}" .
+              ;;
+            macos-zip)
+              mkdir -p publish/macos-stage
+              unzip -q publish/macos/chromonia.zip -d publish/macos-stage
+              cp EULA.MD LICENSE publish/macos-stage/
+              (cd publish/macos-stage && zip -r -y "$GITHUB_WORKSPACE/dist/chromonia-$v-macos.zip" .)
+              ;;
+            *)
+              echo "::error::Unknown archive type: ${{ matrix.archive }}"
+              exit 1
+              ;;
+          esac
 
-            -   name: Install Velopack CLI
-                run: dotnet tool install -g vpk || true
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.artifact }}
+          path: dist
+          if-no-files-found: error
 
-            -   name: Pack (Windows)
-                if: matrix.rid == 'win-x64'
-                shell: pwsh
-                run: |
-                    $version = $env:GITHUB_REF_NAME -replace '^v', ''
-                    vpk pack `
-                      --packId Chromonia `
-                      --packVersion $version `
-                      --packDir publish/win-x64 `
-                      --mainExe chromonia.exe `
-                      --channel win `
-                      --outputDir velopack-out
+  release:
+    name: GitHub Release
+    needs: [prepare, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-            -   name: Pack (macOS)
-                if: matrix.rid == 'osx-universal'
-                shell: bash
-                run: |
-                    version=$(echo $GITHUB_REF_NAME | sed 's/^v//')
-                    unzip publish/osx-universal/chromonia.zip -d publish/osx-universal/app
-                    vpk pack \
-                      --packId Chromonia \
-                      --packVersion $version \
-                      --packDir publish/osx-universal/app/Chromonia.app \
-                      --mainExe Chromonia \
-                      --channel osx \
-                      --outputDir velopack-out
+      - name: Download packaged builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
 
-            -   name: Pack (Linux)
-                if: matrix.rid == 'linux-x64'
-                shell: bash
-                run: |
-                    version=$(echo $GITHUB_REF_NAME | sed 's/^v//')
-                    vpk pack \
-                      --packId Chromonia \
-                      --packVersion $version \
-                      --packDir publish/linux-x64 \
-                      --mainExe chromonia \
-                      --icon Game/icon.png \
-                      --channel linux \
-                      --outputDir velopack-out
+      - name: Extract release notes
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python3 - <<'EOF'
+          import os
+          import pathlib
+          import re
 
-            -   name: Upload to GitHub release
-                shell: bash
-                run: gh release upload ${{ github.ref_name }} velopack-out/*
-                env:
-                    GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          version = os.environ["RELEASE_VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          capture = False
+          out = [f"# Chromonia v{version}", ""]
 
-    publish-itch:
-        name: Publish itch.io ${{ matrix.rid }}
-        needs: build
-        runs-on: ubuntu-latest
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - rid: win-x64
-                      channel: windows
-                    - rid: linux-x64
-                      channel: linux
-                    - rid: osx-universal
-                      channel: mac
+          for line in text.splitlines():
+              match = re.match(r"^##\s+v([0-9.]+)\b", line.strip())
+              if match:
+                  if match.group(1) == version:
+                      capture = True
+                      continue
+                  if capture:
+                      break
+              if not capture:
+                  continue
+              out.append(line)
 
-        steps:
-            -   name: Download build artifact
-                uses: actions/download-artifact@v4
-                with:
-                    name: publish-${{ matrix.rid }}
-                    path: publish/${{ matrix.rid }}
+          pathlib.Path("release-notes.md").write_text("\n".join(out).strip() + "\n", encoding="utf-8")
+          EOF
 
-            -   name: Install butler
-                run: |
-                    curl -L -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
-                    unzip butler.zip
-                    chmod +x butler
-                    ./butler -V
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          v="${{ needs.prepare.outputs.version }}"
+          tag="${{ needs.prepare.outputs.tag }}"
+          gh release create "$tag" \
+            -t "$tag" \
+            -F release-notes.md \
+            "dist/chromonia-$v-windows-64.zip" \
+            "dist/chromonia-$v-windows-32.zip" \
+            "dist/chromonia-$v-linux-64.tar.gz" \
+            "dist/chromonia-$v-macos.zip"
 
-            -   name: Package (Windows / Linux)
-                if: matrix.rid != 'osx-universal'
-                run: |
-                    version=$(echo $GITHUB_REF_NAME | sed 's/^v//')
-                    cd publish/${{ matrix.rid }}
-                    zip -r ../../chromonia-${version}-${{ matrix.channel }}.zip .
+  itch:
+    name: itch.io ${{ matrix.channel }}
+    needs: [prepare, build]
+    if: ${{ !inputs.dry_run && inputs.publish_itch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: windows-64
+            channel: windows
+            ext: zip
+          - artifact: windows-32
+            channel: windows-32
+            ext: zip
+          - artifact: linux-64
+            channel: linux
+            ext: tar.gz
+          - artifact: macos
+            channel: mac
+            ext: zip
 
-            -   name: Package (macOS)
-                if: matrix.rid == 'osx-universal'
-                run: |
-                    version=$(echo $GITHUB_REF_NAME | sed 's/^v//')
-                    unzip publish/osx-universal/chromonia.zip -d publish/osx-universal/app
-                    cd publish/osx-universal/app
-                    zip -r ../../../chromonia-${version}-${{ matrix.channel }}.zip .
+    steps:
+      - name: Download packaged builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
 
-            -   name: Upload to itch.io
-                run: |
-                    version=$(echo $GITHUB_REF_NAME | sed 's/^v//')
-                    ./butler push chromonia-${version}-${{ matrix.channel }}.zip juanmedina/chromonia:${{ matrix.channel }} --userversion $version
-                env:
-                    BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+      - name: Install butler
+        run: |
+          curl -L -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
+          unzip butler.zip
+          chmod +x butler
+          ./butler -V
+
+      - name: Push to itch.io
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+        run: |
+          v="${{ needs.prepare.outputs.version }}"
+          file="dist/chromonia-$v-${{ matrix.artifact }}.${{ matrix.ext }}"
+          ./butler push "$file" "juanmedina/chromonia:${{ matrix.channel }}" --userversion "$v"
